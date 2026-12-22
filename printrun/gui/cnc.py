@@ -21,7 +21,7 @@ import re
 
 import wx
 
-from printrun import gcodealign
+from printrun import gcodealign, pcbdrill
 from printrun.utils import install_locale
 from .utils import make_button
 from .widgets import get_space
@@ -157,6 +157,63 @@ class WorkPositionSizer(wx.BoxSizer):
             root.logError(_("Invalid %s coordinate: %s") % (axis, field.GetValue()))
             return
         root.set_work_position({axis: value})
+
+
+class DrillDialog(wx.Dialog):
+    """Asks for the settings of a PCB drilling job"""
+
+    FIELDS = (  # Setting, label, digits, increment, maximum
+        ("bit", _("Drill bit (mm):"), 2, 0.1, 10),
+        ("depth", _("Depth below the surface (mm):"), 2, 0.1, 20),
+        ("travel_height", _("Travel height above the surface (mm):"), 1, 0.5, 100),
+        ("drill_feed", _("Drilling speed (mm/min):"), 0, 10, 5000),
+        ("travel_feed", _("Travel speed (mm/min):"), 0, 50, 20000),
+        ("dwell", _("Wait above each hole (s):"), 1, 0.5, 60),
+    )
+
+    def __init__(self, root, filename, holes, settings):
+        super().__init__(root, title = _("Drill %s") % os.path.basename(filename))
+        self.holes = holes
+        space = get_space('minor')
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        help_text = wx.StaticText(self, label = _(
+            "All holes are drilled with the same bit. Z0 is the surface of the board, X0 Y0 "
+            "the hole at the lower left. The bit stops just above each hole for the waiting "
+            "time, so that you can check its position and pause if it is wrong.\n"
+            "The spindle has to be switched on by hand."))
+        help_text.Wrap(460)
+        sizer.Add(help_text, 0, wx.ALL, space)
+        grid = wx.FlexGridSizer(2, space, space)
+        grid.AddGrowableCol(0, 1)
+        self.widgets = {}
+        for name, label, digits, increment, maximum in self.FIELDS:
+            widget = wx.SpinCtrlDouble(self, min = 0, max = maximum, inc = increment,
+                                       initial = getattr(settings, name), size = (150, -1))
+            widget.SetDigits(digits)
+            grid.Add(wx.StaticText(self, label = label), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(widget)
+            self.widgets[name] = widget
+        sizer.Add(grid, 0, wx.EXPAND | wx.ALL, space)
+        self.widgets["copper_side"] = wx.CheckBox(self, label = _("Bottom copper side faces up (mirrored)"))
+        self.widgets["copper_side"].SetValue(settings.copper_side)
+        sizer.Add(self.widgets["copper_side"], 0, wx.ALL, space)
+        sizer.Add(wx.StaticText(self, label = _("%d holes") % len(holes)), 0, wx.ALL, space)
+        sizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, space)
+        self.SetSizerAndFit(sizer)
+        self.Bind(wx.EVT_BUTTON, self.on_ok, id = wx.ID_OK)
+        self.CenterOnParent()
+
+    def get_settings(self):
+        return pcbdrill.DrillSettings(**{name: widget.GetValue()
+                                         for name, widget in self.widgets.items()})
+
+    def on_ok(self, event):
+        try:
+            self.get_settings().check()
+        except pcbdrill.DrillError as e:
+            wx.MessageBox(str(e), self.GetTitle(), wx.OK | wx.ICON_ERROR, self)
+            return
+        event.Skip()
 
 
 class AlignDialog(wx.Dialog):

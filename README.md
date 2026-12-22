@@ -329,12 +329,18 @@ layer. This can be disabled with the "Display cutting moves" option.
 * **Set X / Set Y / Set Z** assign the entered coordinate to the current tool
   position, **Zero XY / Zero Z / Zero all** make it the zero point (G92). The
   machine does not move.
+* **Opening a `.kicad_pcb` or `.drl` file** creates `<board>_drill.gcode`, which
+  drills all holes with a single bit, by default mirrored for drilling from the
+  bottom copper side. The bit waits just above each hole, so the job can be
+  paused if the position is wrong. The 3D view shows the outline and the copper
+  of the `.kicad_pcb`, as long as it stays in the same folder. Boards are read with KiCad's `kicad-cli`,
+  drill files must use decimal coordinates. Also available from the command
+  line: `python -m printrun.pcbdrill board.kicad_pcb`.
 * **Align...** matches the loaded file to a workpiece which is not clamped
   exactly straight, e.g. to drill an etched PCB. Choose two holes of the file,
   jog the tool above each of them and click "Use current position". A rotated
   and moved copy named `<file>_aligned.gcode` is saved next to the original and
   loaded. Don't zero or home X and Y between measuring and running that file.
-  A PCB drilled from the copper side needs a mirrored drill file.
 
 ## USING PRONSOLE
 

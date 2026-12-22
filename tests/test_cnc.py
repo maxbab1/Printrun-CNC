@@ -8,8 +8,9 @@ import math
 import os
 import tempfile
 import unittest
+from unittest import mock
 
-from printrun import gcodealign, gcoder
+from printrun import gcodealign, gcoder, pcbdrill, pcbview
 from printrun.gcodealign import AlignError, Alignment, align_lines
 
 JOB = """(milling job)
@@ -177,6 +178,141 @@ class TestCncDetection(unittest.TestCase):
     def test_prints_are_not_cnc(self):
         self.assertFalse(parse(["G1 X1 Y1 E1", "G1 X2 E2"]).is_cnc)
         self.assertFalse(gcoder.GCode(["G1 X1 Y1"]).is_cnc)
+
+
+DRILL_FILE = """M48
+; DRILL file
+FMAT,2
+METRIC
+T1C0.800
+T2C1.200
+%
+G90
+G05
+T1
+X100.0Y-50.0
+X110.0Y-50.0
+T2
+X110.0Y-30.0
+X110.0Y-30.0
+X100.0Y-20.0G85X102.0Y-20.0
+M30""".splitlines()
+
+
+class TestPcbDrill(unittest.TestCase):
+
+    def holes_of(self, **settings):
+        lines = pcbdrill.drill_gcode(pcbdrill.parse_excellon(DRILL_FILE),
+                                     pcbdrill.DrillSettings(**settings))
+        return set(gcodealign.find_plunges(lines)), lines
+
+    def test_parse(self):
+        holes = pcbdrill.parse_excellon(DRILL_FILE)
+        self.assertEqual(len(holes), 5)
+        self.assertEqual(holes[0], ((100, -50), (100, -50), 0.8))
+        self.assertEqual(holes[4], ((100, -20), (102, -20), 1.2))
+
+    def test_top_and_copper_side(self):
+        top, _lines = self.holes_of(copper_side = False)
+        self.assertEqual(top, {(0, 0), (10, 0), (10, 20), (0, 30), (1, 30), (2, 30)})
+        copper, _lines = self.holes_of()
+        # Mirrored, the hole at X110 is now the one at the left
+        self.assertEqual(copper, {(0, 0), (10, 0), (0, 20), (10, 30), (9, 30), (8, 30)})
+
+    def test_travels_are_above_the_board(self):
+        _holes, lines = self.holes_of()
+        z = None
+        for line in gcoder.GCode(lines).lines:
+            if line.is_move and (line.x is not None or line.y is not None):
+                self.assertEqual(z, 3)
+            z = line.current_z
+        self.assertEqual(z, 3)
+
+    def test_inch(self):
+        lines = ["M48", "INCH", "T1C0.0315", "%", "T1", "X1.0Y2.0", "Y3.0"]
+        holes = pcbdrill.parse_excellon(lines)
+        self.assertAlmostEqual(holes[1][0][0], 25.4)
+        self.assertAlmostEqual(holes[1][0][1], 76.2)
+        self.assertAlmostEqual(holes[0][2], 0.8, places = 2)
+
+    def test_unsupported(self):
+        start = ["METRIC", "T1C1.0", "%", "T1"]
+        for lines in (start, start + ["X1Y2"], start + ["G00X1.0Y1.0"], ["T1C1.0"],
+                      start + ["T2"], start + ["X1.0"]):
+            with self.subTest(lines = lines), self.assertRaises(pcbdrill.DrillError):
+                pcbdrill.parse_excellon(lines)
+        with self.assertRaises(pcbdrill.DrillError):
+            self.holes_of(travel_height = 0.2)
+
+    def test_foreign_file_is_kept(self):
+        holes = pcbdrill.parse_excellon(DRILL_FILE)
+        with tempfile.TemporaryDirectory() as folder:
+            board = os.path.join(folder, "board.drl")
+            name = pcbdrill.write_drill_file(board, holes, pcbdrill.DrillSettings())
+            pcbdrill.write_drill_file(board, holes, pcbdrill.DrillSettings())
+            with open(name, "w", encoding = "utf-8") as f:
+                f.write("G0 X1\n")
+            with self.assertRaises(AlignError):
+                pcbdrill.write_drill_file(board, holes, pcbdrill.DrillSettings())
+
+
+BOARD = """(kicad_pcb (version 20240108)
+  (gr_rect (start 100 20) (end 120 50) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (gr_circle (center 105 25) (end 106 25) (layer "Edge.Cuts") (width 0.1))
+  (footprint "R" (layer "B.Cu") (at 110 30 90)
+    (pad "1" thru_hole rect (at 5 0 90) (size 2 1) (drill 0.8) (layers "*.Cu" "*.Mask"))
+    (pad "2" smd rect (at -5 0 90) (size 2 1) (layers "F.Cu")))
+  (segment (start 110 40) (end 115 40) (width 1) (layer "B.Cu"))
+  (segment (start 112 40) (end 117 40) (width 1) (layer "B.Cu"))
+  (segment (start 101 45) (end 119 45) (width 1) (layer "F.Cu")))"""
+
+
+def area(triangles):
+    a, b, c = triangles[0::3], triangles[1::3], triangles[2::3]
+    return sum(abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1])
+                   - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1]))) / 2
+
+
+class TestPcbView(unittest.TestCase):
+
+    def test_areas(self):
+        outlines, copper = pcbview.read_board(BOARD, "B.Cu")
+        self.assertAlmostEqual(area(pcbview.triangulate(outlines, False)), 600 - math.pi, delta = 0.05)
+        # The overlapping tracks count once
+        self.assertAlmostEqual(area(pcbview.triangulate(copper, True)),
+                               2 + 7 + math.pi / 4, delta = 0.05)
+
+    def test_independent_of_pyglet_error_check(self):
+        # pyglet's check returns None while the GUI thread is in a glBegin block
+        from pyglet.gl import glu
+        square = [[(0, 0), (1, 0), (1, 1), (0, 1)]]
+        with mock.patch.object(glu.gluNewTess, "errcheck", lambda *args: None, create = True):
+            self.assertAlmostEqual(area(pcbview.triangulate(square, True)), 1)
+
+    def test_pad_position(self):
+        _outlines, copper = pcbview.read_board(BOARD, "B.Cu")
+        xs, ys = zip(*copper[0])
+        # Rotated counterclockwise, the pad is above the footprint
+        for value, expected in zip((min(xs), max(xs), min(ys), max(ys)), (109.5, 110.5, 24, 26)):
+            self.assertAlmostEqual(value, expected)
+
+    def test_board_follows_the_holes(self):
+        holes = [((105.0, -25.0), (105.0, -25.0), 1.0), ((110.0, -25.0), (110.0, -25.0), 1.0)]
+        alignment = Alignment([(0, 0), (5, 0)], [(7, 3), (7, 8)])
+        for copper_side in (True, False):
+            lines = pcbdrill.drill_gcode(holes, pcbdrill.DrillSettings(copper_side = copper_side),
+                                         "x.kicad_pcb")
+            with self.subTest(copper_side = copper_side), tempfile.TemporaryDirectory() as folder:
+                with open(os.path.join(folder, "x.kicad_pcb"), "w", encoding = "utf-8") as f:
+                    f.write(BOARD)
+                for job in (lines, align_lines(lines, alignment)):
+                    board = pcbview.load_for_gcode(parse(job).lines, folder)
+                    # The pad has to be around one of the holes
+                    pad = [v for v in board.copper.tolist()]
+                    hole = gcodealign.find_plunges(job)
+                    distances = [min(math.dist(v[:2], h) for v in pad) for h in hole]
+                    self.assertAlmostEqual(min(distances), math.hypot(1, 0.5), places = 3)
+                self.assertIsNone(pcbview.load_for_gcode(parse(lines).lines, folder + "/none"))
 
 
 if __name__ == '__main__':

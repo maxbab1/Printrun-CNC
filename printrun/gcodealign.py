@@ -21,6 +21,7 @@ a simple `factor * point + offset`.
 """
 
 import cmath
+import json
 import math
 import os
 import re
@@ -32,6 +33,9 @@ install_locale('pronterface')
 # First line of the files we write: allows to find the original file again and
 # to know that the file can safely be overwritten
 HEADER = "; Aligned by Pronterface from: "
+
+# Comment which tells where the KiCad board of a drilling job is located
+BOARD_PREFIX = "; PCB: "
 
 comment_exp = re.compile(r"\([^()]*\)|;.*")
 word_exp = re.compile(r"([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))\s*")
@@ -82,6 +86,15 @@ def _format(letter, value, digits):
     return letter + text
 
 
+def _align_board(line, alignment):
+    info = json.loads(line[len(BOARD_PREFIX):])
+    a, b, c, d, x, y = info["matrix"]
+    first, second = alignment.factor * complex(a, c), alignment.factor * complex(b, d)
+    offset = alignment.apply(complex(x, y))
+    info["matrix"] = [first.real, second.real, first.imag, second.imag, offset.real, offset.imag]
+    return BOARD_PREFIX + json.dumps(info)
+
+
 def align_lines(lines, alignment):
     """Return the transformed copy of the given G-Code lines.
 
@@ -98,6 +111,9 @@ def align_lines(lines, alignment):
         def fail(message):
             raise AlignError(_("Line %d (%s): %s") % (number, raw.strip(), message))
 
+        if raw.startswith(BOARD_PREFIX):
+            result.append(_align_board(raw, alignment))
+            continue
         code = comment_exp.sub("", raw).strip()
         words = [(w[0].upper(), w[1]) for w in word_exp.findall(code)]
         if words and words[0][0] == "N":
@@ -215,15 +231,20 @@ def source_filename(lines):
     return first[len(HEADER):] if first.startswith(HEADER) else None
 
 
+def write_generated(name, header, source, lines):
+    """Write a generated file, but never replace one which isn't ours"""
+    if os.path.exists(name):
+        with open(name, encoding = "utf-8", errors = "replace") as existing:
+            if not existing.readline().startswith(header):
+                raise AlignError(_("%s already exists and was not created by this tool") % name)
+    with open(name, "w", encoding = "utf-8") as output:
+        output.write("\n".join([header + os.path.basename(source)] + lines) + "\n")
+
+
 def write_aligned(filename, lines, alignment):
     """Write the aligned copy next to the original file, return its name"""
     aligned = align_lines(lines, alignment)
     base, extension = os.path.splitext(filename)
     name = base + "_aligned" + (extension or ".gcode")
-    if os.path.exists(name):
-        with open(name, encoding = "utf-8", errors = "replace") as existing:
-            if source_filename(existing) is None:
-                raise AlignError(_("%s already exists and was not created by this tool") % name)
-    with open(name, "w", encoding = "utf-8") as output:
-        output.write("\n".join([HEADER + os.path.basename(filename)] + aligned) + "\n")
+    write_generated(name, HEADER, filename, aligned)
     return name

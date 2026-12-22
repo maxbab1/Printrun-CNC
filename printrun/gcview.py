@@ -76,6 +76,7 @@ class GcodeViewPanel(wxGLPanel):
 
         self.parent = realparent or parent
         self.initialized = False
+        self.board = None
 
         self.keyinput.register(layerup=self.layerup,
                                layerdown=self.layerdown,
@@ -138,6 +139,11 @@ class GcodeViewPanel(wxGLPanel):
 
             # Apply transformations and draw the models
             self.transform_and_draw(obj, obj.model.display)
+
+        # Transparent, has to be drawn after everything else
+        board = self.board
+        if board:
+            actors.draw_board(board)
 
     # ==========================================================================
     # Utils
@@ -224,6 +230,11 @@ class GcodeViewLoader:
         while next(generator) is not None:
             continue
 
+    def set_board(self, board) -> None:
+        """Display a PCB (pcbview.BoardGeometry) below the toolpath"""
+        self.glpanel.board = board
+        wx.CallAfter(self.Refresh)
+
     def set_gcview_params(self, path_width: float, path_height: float) -> bool:
         return set_gcview_params(self, path_width, path_height)
 
@@ -296,6 +307,7 @@ class GcodeViewMainWrapper(GcodeViewLoader, BaseViz):
     def clear(self) -> None:
         self.model: Optional[GCodeActor] = None
         self.objects[-1].model = None
+        self.glpanel.board = None
         wx.CallAfter(self.Refresh)
 
 
@@ -412,6 +424,7 @@ class GcodeViewFrame(GvizBaseFrame, GcodeViewLoader):
     def clear(self) -> None:
         self.model: Optional[GCodeActor] = None
         self.objects[-1].model = None
+        self.glpanel.board = None
         wx.CallAfter(self.Refresh)
 
 if __name__ == "__main__":

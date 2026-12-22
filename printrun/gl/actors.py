@@ -28,6 +28,8 @@ from ctypes import sizeof
 from pyglet.gl import GLfloat, GLuint, \
                       glEnable, glDisable, glGetFloatv, glLineWidth, \
                       glDrawArrays, glDrawRangeElements, \
+                      glBindBuffer, glBlendFunc, glDepthMask, GL_BLEND, \
+                      GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, \
                       GL_VERTEX_ARRAY, GL_ELEMENT_ARRAY_BUFFER, \
                       GL_UNSIGNED_INT, GL_FLOAT, GL_TRIANGLES, GL_LINES, \
                       GL_ARRAY_BUFFER, GL_STATIC_DRAW,\
@@ -560,6 +562,25 @@ class CuttingPlane:
 # TODO: It would be nice to have a visual representation of the printhead
 # or the nozzle. Due to different printer configurations this would need
 # to be adjustable by the user.
+
+
+def draw_board(board) -> None:
+    """Draw a semi-transparent PCB (pcbview.BoardGeometry)"""
+    glBindBuffer(GL_ARRAY_BUFFER, 0)
+    glDisable(GL_LIGHTING)
+    glDisable(GL_CULL_FACE)
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+    glDepthMask(False)
+    glEnableClientState(GL_VERTEX_ARRAY)
+    for vertices, color in ((board.sheet, (0.1, 0.5, 0.25, 0.25)),
+                            (board.copper, (0.8, 0.4, 0.1, 0.5))):
+        glColor4f(*color)
+        glVertexPointer(3, GL_FLOAT, 0, vertices.ctypes.data)
+        glDrawArrays(GL_TRIANGLES, 0, len(vertices))
+    glDisableClientState(GL_VERTEX_ARRAY)
+    glDepthMask(True)
+    glEnable(GL_CULL_FACE)
 
 
 class MeshModel:

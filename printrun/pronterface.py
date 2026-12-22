@@ -30,11 +30,13 @@ try: import simplejson as json
 except ImportError: import json
 
 from . import gcodealign
+from . import pcbdrill
+from . import pcbview
 from . import pronsole
 from . import printcore
 from printrun.spoolmanager import spoolmanager_gui
 
-from .gui.cnc import AlignDialog, PositionReader
+from .gui.cnc import AlignDialog, DrillDialog, PositionReader
 from .gui.utils import get_iconbundle, get_scaled_icon
 from .utils import install_locale, setup_logging, dosify, \
     format_time, format_duration, \
@@ -1202,6 +1204,8 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         self.settings._add(ColorSetting("gcview_color_current", "#00E5FFCC", _("3D view current layer moves color"), _("Color of moves in current layer in 3D view"), "Colors"), self.update_gcview_colors)
         self.settings._add(ColorSetting("gcview_color_current_printed", "#196600CC", _("3D view printed current layer moves color"), _("Color of already printed moves from current layer in 3D view"), "Colors"), self.update_gcview_colors)
         self.settings._add(StaticTextSetting("note1", _("Note:"), _("Changing some of these settings might require a restart to get effect"), group = "UI"))
+        for name, value in vars(pcbdrill.DrillSettings()).items():
+            self.settings._add(HiddenSetting("pcbdrill_" + name, value))
         recentfilessetting = StringSetting("recentfiles", "[]")
         recentfilessetting.hidden = True
         self.settings._add(recentfilessetting, self.update_recent_files)
@@ -1697,7 +1701,8 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         dlg = None
         if filename is None:
             dlg = wx.FileDialog(self, _("Open file to print"), basedir, style = wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
-            dlg.SetWildcard(_("OBJ, STL, and GCODE files (*.gcode;*.gco;*.g;*.stl;*.STL;*.obj;*.OBJ)|*.gcode;*.gco;*.g;*.stl;*.STL;*.obj;*.OBJ|GCODE files (*.gcode;*.gco;*.g)|*.gcode;*.gco;*.g|OBJ, STL files (*.stl;*.STL;*.obj;*.OBJ)|*.stl;*.STL;*.obj;*.OBJ|All Files (*.*)|*.*"))
+            dlg.SetWildcard(_("GCODE, PCB, OBJ and STL files (*.gcode;*.gco;*.g;*.kicad_pcb;*.drl;*.stl;*.STL;*.obj;*.OBJ)|*.gcode;*.gco;*.g;*.kicad_pcb;*.drl;*.stl;*.STL;*.obj;*.OBJ|GCODE files (*.gcode;*.gco;*.g)|*.gcode;*.gco;*.g|OBJ, STL files (*.stl;*.STL;*.obj;*.OBJ)|*.stl;*.STL;*.obj;*.OBJ|All Files (*.*)|*.*")
+                            + "|" + _("PCB files (*.kicad_pcb;*.drl)|*.kicad_pcb;*.drl"))
             try:
                 dlg.SetFilterIndex(self.settings.last_file_filter)
             except:
@@ -1734,10 +1739,37 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
                               "\n" + traceback.format_exc())
             if name.lower().endswith(".stl") or name.lower().endswith(".obj"):
                 self.slice(name)
+            elif name.lower().endswith(pcbdrill.EXTENSIONS):
+                self.load_pcb(name)
             else:
                 self.load_gcode_async(name)
         else:
             dlg.Destroy()
+
+    def load_pcb(self, filename):
+        """Create and load the drilling G-Code of a KiCad board or drill file"""
+        if not self.can_load_aligned():
+            return
+        try:
+            with wx.BusyCursor():
+                holes = pcbdrill.read_holes(filename)
+            settings = pcbdrill.DrillSettings(**{
+                name: getattr(self.settings, "pcbdrill_" + name)
+                for name in vars(pcbdrill.DrillSettings())})
+            with DrillDialog(self, filename, holes, settings) as dialog:
+                if dialog.ShowModal() != wx.ID_OK:
+                    return
+                settings = dialog.get_settings()
+            for name, value in vars(settings).items():
+                self.set("pcbdrill_" + name, value)
+            name = pcbdrill.write_drill_file(filename, holes, settings)
+        except (pcbdrill.DrillError, gcodealign.AlignError, OSError) as e:
+            self.logError(_("Could not create the drilling job: %s") % e)
+            return
+        self.log(_("Drilling job saved to %s") % name)
+        for line in pcbdrill.describe(holes, settings.bit):
+            self.log(line)
+        self.loadfile(None, name)
 
     def load_gcode_async(self, filename):
         self.filename = filename
@@ -1900,11 +1932,26 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
             # We can't really do any better as the 3D viewer might clone the
             # finalized model from the main visualization
             self.gwindow.p.addfile(gcode)
+            self.load_board_view(gcode)
             if gcode.is_cnc and hasattr(self.gviz, "fit_when_ready"):
                 wx.CallAfter(self.gviz.fit_when_ready)
         except:
             logging.error(traceback.format_exc())
             wx.CallAfter(self.gviz.Refresh)
+
+    def load_board_view(self, gcode):
+        """Show the PCB of a drilling job in the 3D views"""
+        views = [view for view in (self.gviz, self.gwindow) if hasattr(view, "set_board")]
+        if not views or not gcode.is_cnc:
+            return
+        try:
+            board = pcbview.load_for_gcode(gcode.lines, os.path.dirname(self.filename))
+        except Exception as e:
+            # Only decoration, never prevent a job because of it
+            self.logError(_("Could not display the PCB: %s") % e)
+            return
+        for view in views:
+            view.set_board(board)
 
     #  --------------------------------------------------------------
     #  File saving handling

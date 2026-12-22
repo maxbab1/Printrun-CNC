@@ -586,6 +586,10 @@ class wxGLPanel(BASE_CLASS):
                     (dm[4], dm[5], dm[5] - dm[4]))
         else:
             dims = gcode_dims(model.gcode)
+            board = getattr(self, 'board', None)
+            if board:
+                limits = [(min(d[0], b[0]), max(d[1], b[1])) for d, b in zip(dims, board.bounds)]
+                dims = tuple((low, high, high - low) for low, high in limits)
 
         center_x = (dims[0][0] + dims[0][1]) / 2 + offsets[0]
         center_y = (dims[1][0] + dims[1][1]) / 2 + offsets[1]
