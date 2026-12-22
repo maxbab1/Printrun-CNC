@@ -199,7 +199,7 @@ class Camera():
             else:
                 min_side = self.height * self.display_ppi_factor
 
-            dolly_constant = 0.95 * self.display_ppi_factor
+            dolly_constant = 1.05 * self.display_ppi_factor
             self.dolly_factor = 2 * bounding_sphere[1] / min_side * dolly_constant
             self.create_projection_matrix()
 

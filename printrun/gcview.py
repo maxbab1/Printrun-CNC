@@ -272,6 +272,11 @@ class GcodeViewMainWrapper(GcodeViewLoader, BaseViz):
             if not self.refresh_timer.IsRunning():
                 self.refresh_timer.Start()
 
+    def fit_when_ready(self) -> None:
+        """Zoom to the loaded file, if the panel is already able to draw"""
+        if self.glpanel.GLinitialized and self.model:
+            self.glpanel.fit()
+
     def update_actor_colours(self, colour: Tuple[float, float, float]) -> None:
         self.glpanel.focus.update_colour(colour)
         self.glpanel.platform.update_colour(colour)

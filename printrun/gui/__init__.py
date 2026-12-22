@@ -27,6 +27,7 @@ from printrun.utils import install_locale
 install_locale('pronterface')
 
 from .controls import ControlsSizer, add_extra_controls
+from .cnc import WorkPositionSizer
 from .viz import VizPane
 from .log import LogPane
 from .toolbar import MainToolbar
@@ -236,6 +237,10 @@ class MainWindow(wx.Frame):
         controls_sizer = ControlsSizer(self, controls_panel, mini_mode = mini)
         controls_panel.SetSizer(controls_sizer)
         left_sizer = wx.BoxSizer(wx.VERTICAL)
+        if mini:
+            work_panel = self.newPanel(left_real_panel)
+            work_panel.SetSizer(WorkPositionSizer(self, work_panel))
+            left_sizer.Add(work_panel, 0, wx.EXPAND)
         left_sizer.Add(controls_panel, 1, wx.EXPAND)
         left_pane.set_sizer(left_sizer)
         self.lowersizer.Add(leftpanel, 0, wx.EXPAND)

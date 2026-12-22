@@ -21,6 +21,7 @@ from .graph import Graph
 from .widgets import TempGauge
 from wx.lib.agw.floatspin import FloatSpin
 
+from .cnc import WorkPositionSizer
 from .utils import make_button, make_custom_button
 
 class XYZControlsSizer(wx.GridBagSizer):
@@ -33,6 +34,7 @@ class XYZControlsSizer(wx.GridBagSizer):
         self.Add(root.xyb, pos = (0, 1), flag = wx.ALIGN_CENTER)
         root.zb = ZButtons(parentpanel, root.moveZ, root.bgcolor)
         self.Add(root.zb, pos = (0, 2), flag = wx.ALIGN_CENTER)
+        self.Add(WorkPositionSizer(root, parentpanel), pos = (1, 0), span = (1, 3), flag = wx.EXPAND)
 
 def add_extra_controls(self, root, parentpanel, extra_buttons = None, mini_mode = False):
     standalone_mode = extra_buttons is not None

@@ -15,6 +15,7 @@
 
 from queue import Queue
 from collections import deque
+import math
 import numpy
 import wx
 import time
@@ -228,6 +229,8 @@ class Gviz(wx.Panel, BaseViz):
         self.parent = realparent if realparent else parent
         self.size = size
         self.build_dimensions = build_dimensions
+        # Drawn area, differs from the build platform for milling jobs only
+        self.view_dimensions = build_dimensions
         self.grid = grid
         self.Bind(wx.EVT_PAINT, self.paint)
         self.Bind(wx.EVT_SIZE, self.resize)
@@ -284,7 +287,41 @@ class Gviz(wx.Panel, BaseViz):
         self.dirty = True
         self.partial = False
         self.painted_layers = set()
+        if self.view_dimensions is not self.build_dimensions:
+            self.view_dimensions = self.build_dimensions
+            wx.CallAfter(self._rescale_view)
         wx.CallAfter(self.Refresh)
+
+    def _rescale_view(self):
+        """Show the whole drawn area"""
+        self.update_basescale()
+        self.scale = self.basescale
+        self.translate = [0.0, 0.0]
+        self.zoom(0, 0, 1.0)
+
+    def _fit_view_to_job(self, gcode):
+        """Draw the area around the job instead of the build platform.
+
+        The origin of a milling job is wherever the user zeroed the machine on
+        the workpiece, so negative coordinates are perfectly normal and the
+        platform position is meaningless"""
+        if gcode is not self.gcode:
+            return
+        # Stick to the coarse grid so that grid lines stay at round coordinates
+        step = max(self.grid) or 10
+        margin = 5
+        x0 = math.floor((min(gcode.xmin, 0) - margin) / step) * step
+        y0 = math.floor((min(gcode.ymin, 0) - margin) / step) * step
+        x1 = math.ceil((max(gcode.xmax, 0) + margin) / step) * step
+        y1 = math.ceil((max(gcode.ymax, 0) + margin) / step) * step
+        old_x, old_y = self._x(0), self._y(0)
+        self.view_dimensions = [x1 - x0, y1 - y0, self.build_dimensions[2], x0, y0, 0]
+        shift = numpy.array([self._x(0) - old_x, self._y(0) - old_y], dtype = numpy.float32)
+        for shapes in (self.lines, self.arcs):
+            for layer, coords in shapes.items():
+                if len(coords):
+                    shapes[layer] = coords + numpy.tile(shift, coords.shape[1] // 2)
+        self._rescale_view()
 
     def get_currentz(self):
         z = self.layersz[self.layerindex]
@@ -318,8 +355,8 @@ class Gviz(wx.Panel, BaseViz):
             wx.CallAfter(self.Refresh)
 
     def update_basescale(self):
-        self.basescale = 2 * [min(float(self.size[0] - 1) / self.build_dimensions[0],
-                                  float(self.size[1] - 1) / self.build_dimensions[1])]
+        self.basescale = 2 * [min(float(self.size[0] - 1) / self.view_dimensions[0],
+                                  float(self.size[1] - 1) / self.view_dimensions[1])]
 
     def resize(self, event):
         old_basescale = self.basescale
@@ -371,8 +408,8 @@ class Gviz(wx.Panel, BaseViz):
             dc.DrawArc(*arc)
 
     def repaint_everything(self):
-        width = self.scale[0] * self.build_dimensions[0]
-        height = self.scale[1] * self.build_dimensions[1]
+        width = self.scale[0] * self.view_dimensions[0]
+        height = self.scale[1] * self.view_dimensions[1]
         self.blitmap = wx.Bitmap(int(width) + 1, int(height) + 1, -1)
         dc = wx.MemoryDC()
         dc.SelectObject(self.blitmap)
@@ -381,12 +418,22 @@ class Gviz(wx.Panel, BaseViz):
         dc.SetPen(wx.Pen(wx.Colour(180, 180, 150)))
         for grid_unit in self.grid:
             if grid_unit > 0:
-                for x in range(int(self.build_dimensions[0] / grid_unit) + 1):
+                for x in range(int(self.view_dimensions[0] / grid_unit) + 1):
                     draw_x = self.scale[0] * x * grid_unit
                     dc.DrawLine(int(draw_x), 0, int(draw_x), int(height))
-                for y in range(int(self.build_dimensions[1] / grid_unit) + 1):
-                    draw_y = self.scale[1] * (self.build_dimensions[1] - y * grid_unit)
+                for y in range(int(self.view_dimensions[1] / grid_unit) + 1):
+                    draw_y = self.scale[1] * (self.view_dimensions[1] - y * grid_unit)
                     dc.DrawLine(0, int(draw_y), int(width), int(draw_y))
+            dc.SetPen(wx.Pen(wx.Colour(0, 0, 0)))
+
+        if self.view_dimensions is not self.build_dimensions:
+            # Mark the work origin
+            x, y = int(self.scale[0] * self._x(0)), int(self.scale[1] * self._y(0))
+            dc.SetPen(wx.Pen(wx.Colour(0, 90, 220), 2))
+            dc.SetBrush(wx.TRANSPARENT_BRUSH)
+            dc.DrawLine(x - 10, y, x + 11, y)
+            dc.DrawLine(x, y - 10, x, y + 11)
+            dc.DrawCircle(x, y, 5)
             dc.SetPen(wx.Pen(wx.Colour(0, 0, 0)))
 
         if not self.showall:
@@ -474,6 +521,8 @@ class Gviz(wx.Panel, BaseViz):
         if hasattr(self.parent, "layerslider"):
             self.parent.layerslider.SetRange(0, max_layers - 1)
             self.parent.layerslider.SetValue(0)
+        if gcode.is_cnc:
+            wx.CallAfter(self._fit_view_to_job, gcode)
         yield None
 
     def addfile(self, gcode = None, showall = False):
@@ -515,6 +564,12 @@ class Gviz(wx.Panel, BaseViz):
                 arc[0], arc[1], arc[2], arc[3] = arc[2], arc[3], arc[0], arc[1]
             return target, None, arc
 
+        if gline.extruding and gline.e is None and gline.command == "G1" \
+                and target[:2] == start_pos[:2] and target[2] < start_pos[2]:
+            # Plunge of a milling/drilling job, draw it as a small circle
+            x, y = self._x(target[0]), self._y(target[1])
+            return target, None, [x + 0.4, y, x + 0.4, y, x, y]
+
         # ["G0", "G1"]:
         line = [self._x(start_pos[0]),
                 self._y(start_pos[1]),
@@ -523,10 +578,10 @@ class Gviz(wx.Panel, BaseViz):
         return target, line, None
 
     def _y(self, y):
-        return self.build_dimensions[1] - (y - self.build_dimensions[4])
+        return self.view_dimensions[1] - (y - self.view_dimensions[4])
 
     def _x(self, x):
-        return x - self.build_dimensions[3]
+        return x - self.view_dimensions[3]
 
     def add_parsed_gcodes(self, gcode):
         start_time = time.time()

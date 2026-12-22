@@ -320,6 +320,22 @@ To invoke Slic3r directly from Pronterface your slicing command (_Settings_ > _O
 
 If the Slic3r integration option (_Settings_ > _Options_ > _User interface_ > _Enable Slic3r integration_) is checked a new menu will appear after application restart which will allow you to choose among your previously saved Slic3r Print/Filament/Printer settings.
 
+## USING PRONTERFACE WITH A CNC MILL
+
+Files without any extrusion are handled as milling/drilling jobs: feed moves
+(G1, G2, G3) are displayed as cuts, G0 as travels, and each cutting depth as a
+layer. This can be disabled with the "Display cutting moves" option.
+
+* **Set X / Set Y / Set Z** assign the entered coordinate to the current tool
+  position, **Zero XY / Zero Z / Zero all** make it the zero point (G92). The
+  machine does not move.
+* **Align...** matches the loaded file to a workpiece which is not clamped
+  exactly straight, e.g. to drill an etched PCB. Choose two holes of the file,
+  jog the tool above each of them and click "Use current position". A rotated
+  and moved copy named `<file>_aligned.gcode` is saved next to the original and
+  loaded. Don't zero or home X and Y between measuring and running that file.
+  A PCB drilled from the copper side needs a mirrored drill file.
+
 ## USING PRONSOLE
 
 To use pronsole, you need:

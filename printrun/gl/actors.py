@@ -716,6 +716,12 @@ def get_next_move(gcode, layer_idx: int, gline_idx: int) -> Union[Any, None]:
         gline_idx = 0
     return None
 
+def is_vertical_cut(gline, start_pos) -> bool:
+    """Tell whether a move is a plunge or a retract of a milling job"""
+    return bool(gline.extruding and gline.e is None and gline.command == "G1"
+                and (gline.current_x, gline.current_y) == tuple(start_pos[:2])
+                and gline.current_z != start_pos[2])
+
 def interpolate_arcs(gline, prev_gline) -> Iterator[Tuple[Tuple[float, float, float], bool]]:
     if gline.command in ('G2', 'G3'):
         rx = gline.i if gline.i is not None else 0.0
@@ -729,12 +735,7 @@ def interpolate_arcs(gline, prev_gline) -> Iterator[Tuple[Tuple[float, float, fl
         dx = gline.current_x - cx
         dy = gline.current_y - cy
         a_end = math.atan2(dy, dx)
-        a_delta = a_end - a_start
-
-        if gline.command == "G3" and a_delta <= 0:
-            a_delta += math.tau
-        elif gline.command == "G2" and a_delta >= 0:
-            a_delta -= math.tau
+        a_delta = gcoder.arc_sweep(a_start, a_end, gline.command == "G2")
 
         z0 = prev_gline.current_z
         dz = gline.current_z - z0
@@ -853,6 +854,7 @@ class GcodeModel(Model):
         prev_pos = (0, 0, 0)
         prev_gline = None
         prev_extruding = False
+        chain_broken = False
         layer_idx = 0
 
         self.printed_until = 0
@@ -904,7 +906,35 @@ class GcodeModel(Model):
                             delta_x = current_pos[0] - prev_pos[0]
                             delta_y = current_pos[1] - prev_pos[1]
                             norm = delta_x * delta_x + delta_y * delta_y
-                            if norm == 0:  # Don't draw anything if this move is Z+E only
+                            if norm == 0:
+                                if not is_vertical_cut(gline, prev_pos):
+                                    # Don't draw anything if this move is Z+E only
+                                    continue
+                                # Plunge of a milling job. It is a closed box of
+                                # its own, not linked to the neighbouring moves
+                                self._reserve_vertical_cut(vertex_k, index_k)
+                                first = vertex_k // 3
+                                ring = ((1, 0), (0, 1), (-1, 0), (0, -1))
+                                for z in (prev_pos[2], current_pos[2]):
+                                    for nx, ny in ring:
+                                        vertices[vertex_k : vertex_k + 3] = (
+                                            prev_pos[0] + nx * self.path_halfwidth,
+                                            prev_pos[1] + ny * self.path_halfwidth, z)
+                                        normals[vertex_k : vertex_k + 3] = (nx, ny, 0)
+                                        colors[color_k : color_k + 3] = \
+                                            self.movement_color(gline)[:buffered_color_len]
+                                        vertex_k += 3
+                                        color_k += 3
+                                box = triangulate_rectangle(first, first + 1, first + 2, first + 3) \
+                                    + triangulate_box(*range(first, first + 8)) \
+                                    + triangulate_rectangle(first + 7, first + 6, first + 5, first + 4)
+                                if current_pos[2] < prev_pos[2]:
+                                    # Keep the faces oriented outwards
+                                    box.reverse()
+                                indices[index_k : index_k + len(box)] = box
+                                index_k += len(box)
+                                prev_pos = current_pos
+                                chain_broken = True
                                 continue
                             norm = math.sqrt(norm)
                             move_normal_x = - delta_y / norm
@@ -938,7 +968,8 @@ class GcodeModel(Model):
                                 new_norms.extend((0, 0, -1))
                                 new_norms.extend((move_x, move_y, 0))
 
-                            if prev_gline and prev_gline.extruding or prev_extruding:
+                            if (prev_gline and prev_gline.extruding or prev_extruding) \
+                                    and not chain_broken:
                                 # Store previous vertices indices
                                 prev_id = vertex_k // 3 - 4
                                 avg_move_normal_x = (prev_move_normal_x + move_normal_x) / 2
@@ -995,7 +1026,9 @@ class GcodeModel(Model):
                                                                     first + 2, first + 3)
 
                             next_move = get_next_move(model_data, layer_idx, gline_idx)
-                            next_is_extruding = interpolated or next_move and next_move.extruding
+                            next_is_extruding = interpolated or next_move and next_move.extruding \
+                                and not is_vertical_cut(next_move, current_pos)
+                            chain_broken = False
                             if not next_is_extruding:
                                 # Compute caps and link everything
                                 compute_vertices(move_normal_x, move_normal_y,
@@ -1104,6 +1137,14 @@ class GcodeModel(Model):
         logging.debug(_('GL: Initialized GCode model in %.2f seconds') % (t_end - t_start))
         logging.debug(_('GL: GCode model vertex count: %d') % ((len(self.vertices) + len(self.travels)) // 3))
         yield None
+
+    def _reserve_vertical_cut(self, vertex_k: int, index_k: int) -> None:
+        """Grow the buffers if there's no room for another vertical cut"""
+        ratio = max((vertex_k + 24) / self.vertices.size,
+                    (index_k + 36) / self.indices.size)
+        if ratio > 1:
+            for buffer in (self.vertices, self.colors, self.normals, self.indices):
+                buffer.resize(int(buffer.size * ratio * 1.5), refcheck = False)
 
     def copy(self) -> 'GcodeModel':
         copy = GcodeModel()

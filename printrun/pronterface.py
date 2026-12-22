@@ -29,10 +29,12 @@ import re
 try: import simplejson as json
 except ImportError: import json
 
+from . import gcodealign
 from . import pronsole
 from . import printcore
 from printrun.spoolmanager import spoolmanager_gui
 
+from .gui.cnc import AlignDialog, PositionReader
 from .gui.utils import get_iconbundle, get_scaled_icon
 from .utils import install_locale, setup_logging, dosify, \
     format_time, format_duration, \
@@ -159,6 +161,8 @@ class PronterWindow(MainWindow, pronsole.pronsole):
         self.excluder = None
         self.slicep = None
         self.current_pos = [0, 0, 0]
+        self.position_reader = PositionReader(self)
+        self.align_dialog = None
         self.paused = False
         self.uploading = False
         self.sentglines = queue.Queue(0)
@@ -707,6 +711,61 @@ class PronterWindow(MainWindow, pronsole.pronsole):
             return
         self.p.send_now('M114')
 
+    def can_move_origin(self):
+        """Check that the machine is connected and idle. A paused job counts as
+        busy, as resuming goes back to the coordinates where it was paused"""
+        if not self.p.online:
+            self.logError(_("Printer is not online."))
+        elif self.p.printing or self.p.paused:
+            self.logError(_("Not possible while a job is running or paused."))
+        else:
+            return True
+        return False
+
+    def set_work_position(self, coordinates):
+        """Assign coordinates, e.g. {"X": 0, "Y": 0}, to the current position"""
+        if not self.can_move_origin():
+            return
+        command = "G92 " + " ".join("%s%.4f" % item for item in coordinates.items())
+        self.p.send_now(command)
+        self.p.send_now("M114")
+        self.log(_("Current position set: %s") % command)
+
+    def can_load_aligned(self):
+        if self.p.printing or self.p.paused:
+            self.logError(_("Not possible while a job is running or paused."))
+            return False
+        return True
+
+    def align_gcode(self, event = None):
+        """Open the two point alignment dialog"""
+        if self.loading_gcode or not self.fgcode or not self.filename:
+            self.logError(_("Please load a G-Code file first."))
+            return
+        lines = [line.raw for line in self.fgcode]
+        filename = self.filename
+        original = gcodealign.source_filename(lines)
+        if original is not None:
+            # Always start from the original file, whose coordinates are known
+            filename = os.path.join(os.path.dirname(filename), os.path.basename(original))
+            try:
+                with open(filename, encoding = "utf-8") as f:
+                    lines = f.read().splitlines()
+            except (OSError, UnicodeDecodeError) as e:
+                self.logError(_("Could not read the original file: %s") % e)
+                return
+        if self.align_dialog:
+            if self.align_dialog.filename == filename and self.align_dialog.lines == lines:
+                self.align_dialog.Raise()
+                return
+            self.align_dialog.Close()
+        self.align_dialog = AlignDialog(self, lines, filename)
+        self.align_dialog.Show()
+
+    def origin_changed(self):
+        if self.align_dialog:
+            self.align_dialog.origin_changed()
+
     def clamped_move_message(self):
         self.log(_("Manual move outside of the build volume prevented (see the \"Clamp manual moves\" option)."))
 
@@ -828,6 +887,7 @@ class PronterWindow(MainWindow, pronsole.pronsole):
         # Tools Menu
         m = wx.Menu()
         self.Bind(wx.EVT_MENU, self.do_editgcode, m.Append(-1, _("&Edit..."), _(" Edit open file")))
+        self.Bind(wx.EVT_MENU, self.align_gcode, m.Append(-1, _("Align to workpiece..."), _(" Rotate and move the G-Code to match two points measured on the workpiece")))
         self.Bind(wx.EVT_MENU, self.plate, m.Append(-1, _("Plater"), _(" Compose 3D models into a single plate")))
         self.Bind(wx.EVT_MENU, self.plate_gcode, m.Append(-1, _("G-Code Plater"), _(" Compose G-Codes into a single plate")))
         self.Bind(wx.EVT_MENU, self.exclude, m.Append(-1, _("Excluder"), _(" Exclude parts of the bed from being printed")))
@@ -1085,7 +1145,7 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         self.settings._add(BooleanSetting("clamp_jogging", False, _("Clamp manual moves"), _("Prevent manual moves from leaving the specified build dimensions"), "Printer"))
         self.settings._add(BooleanSetting("display_progress_on_printer", False, _("Display progress on printer"), _("Show progress on printers display (sent via M117, might not be supported by all printers)"), "Printer"))
         self.settings._add(SpinSetting("printer_progress_update_interval", 10., 0, 120, _("Printer progress update interval"), _("Interval in which pronterface sends the progress to the printer if enabled, in seconds"), "Printer"))
-        self.settings._add(BooleanSetting("cutting_as_extrusion", True, _("Display cutting moves"), _("Show moves where spindle is active as printing moves"), "Printer"))
+        self.settings._add(BooleanSetting("cutting_as_extrusion", True, _("Display cutting moves"), _("Show moves where spindle is active as printing moves. In files without any extrusion (milling, drilling) all feed moves G1/G2/G3 are shown as cuts and G0 as travels"), "Printer"))
         self.settings._add(ComboSetting("uimode", _("Standard"), [_("Standard"), _("Compact"), ], _("Interface mode"), _("Standard interface is a one-page, three columns layout with controls/visualization/log\nCompact mode is a one-page, two columns layout with controls + log/visualization"), "UI"), self.on_ui_reload)
         # self.settings._add(ComboSetting("uimode", _("Standard"), [_("Standard"), _("Compact"), _("Tabbed"), _("Tabbed with platers")], _("Interface mode"), _("Standard interface is a one-page, three columns layout with controls/visualization/log\nCompact mode is a one-page, two columns layout with controls + log/visualization"), "UI"), self.on_ui_reload)
         self.settings._add(ComboSetting("controlsmode", _("Standard"), (_("Standard"), _("Mini"), ), _("Controls mode"), _("Standard controls include all controls needed for printer setup and calibration, while Mini controls are limited to the ones needed for daily printing"), "UI"), self.on_ui_reload)
@@ -1767,9 +1827,14 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         gcode = self.fgcode
         self.spool_manager.refresh()
 
-        self.log(_("%s of filament used in this print") % format_length(gcode.filament_length))
+        if gcode.is_cnc:
+            self.log(_("No extrusion found, handling the file as a milling/drilling job"))
+        else:
+            self.log(_("%s of filament used in this print") % format_length(gcode.filament_length))
 
-        if len(gcode.filament_length_multi) > 1:
+        if gcode.is_cnc:
+            pass
+        elif len(gcode.filament_length_multi) > 1:
             for i in enumerate(gcode.filament_length_multi):
                 if self.spool_manager.getSpoolName(i[0]) is None:
                     logging.info("- Extruder %d: %0.02fmm" % (i[0], i[1]))
@@ -1835,6 +1900,8 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
             # We can't really do any better as the 3D viewer might clone the
             # finalized model from the main visualization
             self.gwindow.p.addfile(gcode)
+            if gcode.is_cnc and hasattr(self.gviz, "fit_when_ready"):
+                wx.CallAfter(self.gviz.fit_when_ready)
         except:
             logging.error(traceback.format_exc())
             wx.CallAfter(self.gviz.Refresh)
@@ -1914,6 +1981,11 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         """Callback when a printer gcode has been sent"""
         if not gline:
             pass
+        elif gline.command == "M114":
+            self.position_reader.on_sent(line)
+        elif gline.command == "G28" or gline.command == "G92" \
+                and (gline.x is not None or gline.y is not None or gline.raw.strip() == "G92"):
+            wx.CallAfter(self.origin_changed)
         elif gline.command in ["M104", "M109"]:
             gline_s = gcoder.S(gline)
             if gline_s is not None:
@@ -2088,6 +2160,7 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
             isreport = report_type != REPORT_NONE
             if report_type & REPORT_POS:
                 self.update_pos()
+                self.position_reader.on_report()
             elif report_type & REPORT_TEMP:
                 wx.CallAfter(self.tempdisp.SetLabel, self.tempreadings.strip().replace("ok ", ""))
                 self.update_tempdisplay()

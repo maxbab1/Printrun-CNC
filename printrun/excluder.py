@@ -45,12 +45,12 @@ class ExcluderWindow(gviz.GvizWindow):
         self.CenterOnParent()
 
     def real_to_gcode(self, x, y):
-        return (x + self.p.build_dimensions[3],
-                self.p.build_dimensions[4] + self.p.build_dimensions[1] - y)
+        return (x + self.p.view_dimensions[3],
+                self.p.view_dimensions[4] + self.p.build_dimensions[1] - y)
 
     def gcode_to_real(self, x, y):
-        return (x - self.p.build_dimensions[3],
-                self.p.build_dimensions[1] - (y - self.p.build_dimensions[4]))
+        return (x - self.p.view_dimensions[3],
+                self.p.view_dimensions[1] - (y - self.p.build_dimensions[4]))
 
     def mouse(self, event):
         if event.ButtonUp(wx.MOUSE_BTN_LEFT) \

@@ -30,6 +30,10 @@ gcode_strip_comment_exp = re.compile(r"\([^\(\)]*\)|;.*|[/\*].*\n")
 m114_exp = re.compile(r"\([^\(\)]*\)|[/\*].*\n|([XYZ]):?([-+]?[0-9]*\.?[0-9]*)")
 specific_exp = r"(?:\([^\(\)]*\))|(?:;.*)|(?:[/\*].*\n)|(%s[-+]?[0-9]*\.?[0-9]*)"
 move_gcodes = ["G0", "G1", "G2", "G3"]
+feed_gcodes = ["G1", "G2", "G3"]
+# Used to tell subtractive (milling, drilling) files from 3D prints
+extruding_move_exp = re.compile(r"\s*(?:N\d+\s*)?G0*[0-3](?!\d)[^;(]*E\s*[-+.\d]", re.I)
+spindle_on_exp = re.compile(r"\s*(?:N\d+\s*)?M0*[34](?!\d)", re.I)
 
 class PyLine:
 
@@ -87,7 +91,13 @@ def split(line):
         logging.warning("raw G-Code line \"%s\" could not be parsed" % line.raw)
         return [line.raw]
     command = split_raw[0]
-    line.command = command[0].upper() + command[1]
+    number = command[1]
+    if len(number) > 1 and number[0] == "0" and command[0] in "gm":
+        # CAM programs often write G00, G01, M03...
+        number = number.lstrip("0")
+        if not number or number[0] == ".":
+            number = "0" + number
+    line.command = command[0].upper() + number
     line.is_move = line.command in move_gcodes
     return split_raw
 
@@ -100,6 +110,33 @@ def parse_coordinates(line, split_raw, imperial = False, force = False):
         code = bit[0]
         if code not in gcode_parsed_nonargs and bit[1]:
             setattr(line, code, unit_factor * float(bit[1]))
+
+def arc_sweep(start, end, clockwise):
+    """Signed angle travelled from start to end, a full turn if they coincide"""
+    sweep = (start - end if clockwise else end - start) % math.tau
+    if sweep < 1e-6:
+        sweep = math.tau
+    return -sweep if clockwise else sweep
+
+def arc_extents(line, start_x, start_y):
+    """Bounding box (xmin, xmax, ymin, ymax) of a G2/G3 move with I/J center"""
+    end_x, end_y = line.current_x, line.current_y
+    xs, ys = [start_x, end_x], [start_y, end_y]
+    i, j = line.i or 0, line.j or 0
+    radius = math.hypot(i, j)
+    if radius:
+        center_x, center_y = start_x + i, start_y + j
+        start = math.atan2(-j, -i)
+        end = math.atan2(end_y - center_y, end_x - center_x)
+        sweep = abs(arc_sweep(start, end, line.command == "G2"))
+        if line.command == "G2":  # clockwise: same arc walked backwards
+            start = end
+        for quarter in range(4):
+            angle = quarter * math.pi / 2
+            if (angle - start) % math.tau <= sweep:
+                xs.append(center_x + radius * math.cos(angle))
+                ys.append(center_y + radius * math.sin(angle))
+    return min(xs), max(xs), min(ys), max(ys)
 
 class Layer(list):
 
@@ -124,6 +161,10 @@ class GCode:
 
     imperial = False
     cutting = False
+    # True if the file was detected as a milling/drilling job: no move extrudes
+    # anything, so feed moves (G1, G2, G3) are cuts and G0 are rapid travels
+    is_cnc = False
+    has_spindle_on = False
     relative = False
     relative_e = False
     current_tool = 0
@@ -233,6 +274,8 @@ class GCode:
             self.lines = [line_class(l2) for l2 in
                           (l.strip() for l in data)
                           if l2]
+            if self.cutting_as_extrusion:
+                self._detect_cnc()
             self._preprocess(build_layers = True,
                              layer_callback = layer_callback)
         else:
@@ -244,6 +287,16 @@ class GCode:
             self.layers = {}
             self.layer_idxs = array('I', [])
             self.line_idxs = array('I', [])
+
+    def _detect_cnc(self):
+        """Find out whether the file is a milling job rather than a print"""
+        has_spindle_on = False
+        for line in self.lines:
+            if extruding_move_exp.match(line.raw):
+                return
+            has_spindle_on = has_spindle_on or bool(spindle_on_exp.match(line.raw))
+        self.is_cnc = True
+        self.has_spindle_on = has_spindle_on
 
     def has_index(self, i):
         return i < len(self)
@@ -388,6 +441,9 @@ class GCode:
             ymin_e = float("inf")
             xmax_e = float("-inf")
             ymax_e = float("-inf")
+            # Depth range of the cutting moves of milling jobs
+            zmin_cut = float("inf")
+            zmax_cut = float("-inf")
 
             # Duration estimation
             # TODO:
@@ -501,6 +557,7 @@ class GCode:
                     parse_coordinates(line, split_raw, imperial)
 
                 # Compute current position
+                prev_x, prev_y, prev_z = current_x, current_y, current_z
                 if line.is_move:
                     x = line.x
                     y = line.y
@@ -567,7 +624,16 @@ class GCode:
                     elif line.command == "G92":
                         offset_e = current_e - line.e
                         offset_e_multi = current_e_multi - line.e
-                if cutting and self.cutting_as_extrusion:
+                if self.is_cnc:
+                    # Without any M3/M4 in the file, the spindle is assumed to
+                    # be switched by hand and always on
+                    if line.command in feed_gcodes and (cutting or not self.has_spindle_on):
+                        line.extruding = True
+                        # Plunges alone do not make a layer, otherwise each
+                        # hole of a drilling job would be a layer of its own
+                        cur_layer_has_extrusion |= (current_x != prev_x or current_y != prev_y
+                                                    or line.i is not None or line.j is not None)
+                elif cutting and self.cutting_as_extrusion:
                     line.extruding = True
 
                 self.current_e_multi[current_tool]=current_e_multi
@@ -579,7 +645,16 @@ class GCode:
                 if build_layers:
                     # Update bounding box
                     if line.is_move:
-                        if line.extruding:
+                        if line.extruding and self.is_cnc:
+                            if line.command == "G1":
+                                x1, x2, y1, y2 = prev_x, current_x, prev_y, current_y
+                            else:
+                                x1, x2, y1, y2 = arc_extents(line, prev_x, prev_y)
+                            xmin_e, xmax_e = min(xmin_e, x1, x2), max(xmax_e, x1, x2)
+                            ymin_e, ymax_e = min(ymin_e, y1, y2), max(ymax_e, y1, y2)
+                            zmin_cut = min(zmin_cut, current_z)
+                            zmax_cut = max(zmax_cut, current_z)
+                        elif line.extruding:
                             if line.current_x is not None:
                                 # G0 X10 ; G1 X20 E5 results in 10..20 even as G0 is not extruding
                                 xmin_e = min(xmin_e, line.current_x, xmin_e if lastx is None else lastx)
@@ -728,7 +803,9 @@ class GCode:
                 self.filament_length_multi[i[0]]=i[1]
 
 
-            if self.filament_length > 0:
+            if self.is_cnc and not math.isinf(zmin_cut):
+                zmin, zmax = zmin_cut, zmax_cut
+            if self.filament_length > 0 or self.is_cnc and not math.isinf(zmin_cut):
                 self.xmin = xmin_e if not math.isinf(xmin_e) else 0
                 self.xmax = xmax_e if not math.isinf(xmax_e) else 0
                 self.ymin = ymin_e if not math.isinf(ymin_e) else 0
