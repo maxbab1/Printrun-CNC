@@ -336,6 +336,12 @@ layer. This can be disabled with the "Display cutting moves" option.
   of the `.kicad_pcb`, as long as it stays in the same folder. Boards are read with KiCad's `kicad-cli`,
   drill files must use decimal coordinates. Also available from the command
   line: `python -m printrun.pcbdrill board.kicad_pcb`.
+* Boards can also be **milled out along their outline**, with a separate file
+  `<board>_outline.gcode` for the manual tool change. It uses the same zero point
+  as the drilling job and is aligned together with it. After drilling, change the
+  tool, zero Z only and run `<board>_outline_aligned.gcode`. Tabs keep the board
+  attached to the frame. These jobs disable the idle timeout of the motors (`M84 S0`), as the position
+  would get lost otherwise. Use "Motors off" when finished.
 * **Align...** matches the loaded file to a workpiece which is not clamped
   exactly straight, e.g. to drill an etched PCB. Choose two holes of the file,
   jog the tool above each of them and click "Use current position". A rotated

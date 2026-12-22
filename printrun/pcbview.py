@@ -24,6 +24,8 @@ from ctypes import CFUNCTYPE, POINTER, c_double, c_float, c_ubyte, c_uint, c_voi
 import numpy as np
 
 from .gcodealign import BOARD_PREFIX
+from .utils import install_locale
+install_locale('pronterface')
 
 THICKNESS = 1.5  # mm
 COPPER_HEIGHT = 0.035  # mm
@@ -218,8 +220,9 @@ def on_layer(node, layer):
     return layer in layers or layer != "Edge.Cuts" and ("*.Cu" in layers or "F&B.Cu" in layers)
 
 
-def join_paths(paths, tolerance = 0.02):
-    """Join lines and arcs to closed contours"""
+def join_paths(paths, strict = False, tolerance = 0.02):
+    """Join lines and arcs to closed contours. Open ones are closed by a
+    straight line or, if strict, raise a ValueError"""
     paths = [list(p) for p in paths if len(p) > 1]
     loops = []
     while paths:
@@ -233,14 +236,17 @@ def join_paths(paths, tolerance = 0.02):
                     loop += paths.pop(i)[-2::-1]
                     break
             else:
-                break  # Open outline
+                if strict:
+                    raise ValueError(_("The board outline is not closed near X%.2f Y%.2f") % tuple(loop[-1]))
+                break
         if len(loop) >= 3:
             loops.append(loop)
     return loops
 
 
-def read_board(text, layer):
-    """Return the contours of the board edge and of the copper layer"""
+def read_board(text, layer, strict = False):
+    """Return the contours of the board edge and of the copper layer. If strict,
+    there has to be a real, closed edge"""
     board = parse_sexpr(text)
     old_format = (numbers(board, "version") or [0])[0] < 20200000
     if old_format:
@@ -287,7 +293,9 @@ def read_board(text, layer):
                     if width:
                         copper += [capsule(a, b, width) for a, b in zip(path, path[1:] + path[:1])]
     copper = [c for c in copper if len(c) >= 3]
-    outlines = closed_edges + join_paths(edges)
+    outlines = closed_edges + join_paths(edges, strict)
+    if not outlines and strict:
+        raise ValueError(_("The board has no outline"))
     if not outlines and copper:
         # Board without edge: use the area of the copper
         xs, ys = zip(*(p for contour in copper for p in contour))
@@ -298,6 +306,24 @@ def read_board(text, layer):
 def triangulate(contours, union):
     """Triangulate the union of all contours or, if not union, the area inside
     of an odd number of contours. Returns an array of n x 2 vertices"""
+    oriented = []
+    for contour in contours:
+        area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(contour, contour[1:] + contour[:1]))
+        oriented.append(contour if area > 0 else contour[::-1])
+    points, primitives = tesselate(oriented, union, False)
+    indices = [index for primitive in primitives for index in primitive]
+    return np.array(points, dtype = float).reshape(-1, 2)[indices]
+
+
+def union_boundary(contours):
+    """Return the loops around the union of all contours, where clockwise
+    contours are holes. Material is at the left side of the resulting loops"""
+    points, loops = tesselate(contours, True, True)
+    return [[points[index] for index in loop] for loop in loops]
+
+
+def tesselate(contours, union, boundary_only):
+    """Run the GLU tesselator. Returns the points and lists of their indices"""
     from pyglet.gl import glu
 
     def raw(name, result, *arguments):
@@ -320,25 +346,26 @@ def triangulate(contours, union):
 
     points = []
     keep = []  # Coordinates have to stay alive until the end
-    triangles = []
+    primitives = []
     errors = []
 
     def on_vertex(data):
-        triangles.append((data or 0) - 1)
+        primitives[-1].append((data or 0) - 1)
 
     def on_combine(coords, _data, _weight, out):
         points.append((coords[0], coords[1]))
         out[0] = len(points)
 
-    callbacks = (
-        (glu.GLU_TESS_BEGIN, CFUNCTYPE(None, c_uint)(lambda mode: None)),
+    callbacks = [
+        (glu.GLU_TESS_BEGIN, CFUNCTYPE(None, c_uint)(lambda mode: primitives.append([]))),
         (glu.GLU_TESS_VERTEX, CFUNCTYPE(None, c_void_p)(on_vertex)),
         (glu.GLU_TESS_END, CFUNCTYPE(None)(lambda: None)),
         (glu.GLU_TESS_ERROR, CFUNCTYPE(None, c_uint)(errors.append)),
-        # Having this callback makes GLU create independent triangles only
-        (glu.GLU_TESS_EDGE_FLAG, CFUNCTYPE(None, c_ubyte)(lambda flag: None)),
         (glu.GLU_TESS_COMBINE, CFUNCTYPE(None, POINTER(c_double), POINTER(c_void_p),
-                                         POINTER(c_float), POINTER(c_void_p))(on_combine)))
+                                         POINTER(c_float), POINTER(c_void_p))(on_combine))]
+    if not boundary_only:
+        # Having this callback makes GLU create independent triangles only
+        callbacks.append((glu.GLU_TESS_EDGE_FLAG, CFUNCTYPE(None, c_ubyte)(lambda flag: None)))
     tess = new_tess()
     if not tess:
         raise MemoryError("Could not create a GLU tesselator")
@@ -347,12 +374,12 @@ def triangulate(contours, union):
             set_callback(tess, which, cast(function, c_void_p))
         set_property(tess, glu.GLU_TESS_WINDING_RULE,
                      glu.GLU_TESS_WINDING_NONZERO if union else glu.GLU_TESS_WINDING_ODD)
+        set_property(tess, glu.GLU_TESS_BOUNDARY_ONLY, boundary_only)
         set_normal(tess, 0, 0, 1)
         begin_polygon(tess, None)
         for contour in contours:
-            area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(contour, contour[1:] + contour[:1]))
             begin_contour(tess)
-            for x, y in contour if area > 0 else reversed(contour):
+            for x, y in contour:
                 points.append((x, y))
                 coords = (c_double * 3)(x, y, 0)
                 keep.append(coords)
@@ -363,7 +390,7 @@ def triangulate(contours, union):
         delete_tess(tess)
     if errors:
         raise ValueError("Could not triangulate the board (GLU error %d)" % errors[0])
-    return np.array(points, dtype = float).reshape(-1, 2)[triangles]
+    return points, primitives
 
 
 def build_geometry(outlines, copper, matrix):

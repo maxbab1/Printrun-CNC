@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with Printrun.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Create drilling G-Code from KiCad boards or Excellon drill files.
+"""Create drilling and milling G-Code from KiCad boards or Excellon drill files.
 
 All holes are drilled with one single bit, bigger ones have to be opened up by
 hand. Can also be used from the command line:
@@ -33,11 +33,14 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass
 
-from .gcodealign import BOARD_PREFIX, AlignError, write_generated
+from . import pcboutline, pcbview
+from .gcodealign import BOARD_PREFIX, AlignError, write_aligned, write_generated
 from .utils import install_locale
 install_locale('pronterface')
 
 HEADER = "; Drill job created by Pronterface from: "
+DRILL_SUFFIX = "_drill.gcode"
+OUTLINE_SUFFIX = "_outline.gcode"
 EXTENSIONS = (".drl", ".kicad_pcb")
 # Height above the surface where the bit stops before drilling (mm)
 APPROACH = 0.5
@@ -60,10 +63,19 @@ class DrillSettings:
     travel_feed: float = 600.0  # mm/min
     dwell: float = 1.0  # Seconds to wait above each hole
     copper_side: bool = True  # Mirrored, as seen from the bottom copper layer
+    outline: bool = True  # Also create a job which mills out the board
+    mill: float = 3.0  # Diameter
+    mill_step: float = 0.5  # Depth of each pass
+    mill_feed: float = 120.0  # mm/min
+    mill_plunge: float = 45.0  # mm/min
+    tabs: int = 4  # Connections to the frame which hold the board
 
     def check(self):
         if min(self.bit, self.depth, self.drill_feed, self.travel_feed) <= 0 or self.dwell < 0:
             raise DrillError(_("Drill size, depth and speeds must be positive"))
+        if self.outline and (min(self.mill, self.mill_step, self.mill_feed, self.mill_plunge) <= 0
+                             or self.tabs < 0):
+            raise DrillError(_("Mill size, depth per pass and speeds must be positive"))
         if self.travel_height <= APPROACH:
             raise DrillError(_("The travel height must be above %.1f mm") % APPROACH)
 
@@ -188,35 +200,94 @@ def sort_points(points, start):
     return path
 
 
-def drill_gcode(holes, settings, board = None):
-    """Create the G-Code. The hole next to the lower left corner becomes X0 Y0
-    and the surface of the board is Z0. The name of the KiCad board is only
-    needed to display it"""
-    settings.check()
-    points = drill_points(holes, settings.bit)
-    if settings.copper_side:
-        points = [(-x, y) for x, y in points]
+def machine_matrix(holes, settings):
+    """Transformation [a, b, c, d, x, y] from the drill file to the machine.
+    The hole next to the lower left corner becomes X0 Y0"""
+    sign = -1 if settings.copper_side else 1
+    points = [(sign * x, y) for x, y in drill_points(holes, settings.bit)]
     corner = min(p[0] for p in points), min(p[1] for p in points)
     origin = min(points, key = lambda p: (math.dist(p, corner), p))
-    points = [(round(x - origin[0], 4), round(y - origin[1], 4)) for x, y in points]
-    up = "G0 Z%.3f F%g" % (settings.travel_height, settings.travel_feed)
-    lines = ["; %d holes with a %g mm bit, %s" % (
-                 len(points), settings.bit,
-                 "seen from the bottom copper side" if settings.copper_side else "seen from the top"),
-             "; Z0 is the board surface, X0 Y0 the hole at the lower left",
-             "G21", "G90", up]
+    return [sign, 0, 0, 1, -origin[0], -origin[1]]
+
+
+def job_start(comment, settings, matrix, board):
+    """First lines of all jobs. The name of the KiCad board is only needed to
+    display it"""
+    lines = []
     if board:
         info = {"file": os.path.basename(board),
                 "layer": "B.Cu" if settings.copper_side else "F.Cu",
-                "matrix": [-1 if settings.copper_side else 1, 0, 0, 1, -origin[0], -origin[1]]}
-        lines.insert(0, BOARD_PREFIX + json.dumps(info))
+                "matrix": matrix}
+        lines.append(BOARD_PREFIX + json.dumps(info))
+    return lines + [
+        "; %s, %s" % (comment, "seen from the bottom copper side" if settings.copper_side
+                      else "seen from the top"),
+        "; Z0 is the board surface, X0 Y0 the hole at the lower left",
+        # Without a timeout for the motors, the position could get lost while
+        # changing the tool between two jobs
+        "M84 S0",
+        "G21", "G90"]
+
+
+def drill_gcode(holes, settings, board = None):
+    """Create the G-Code which drills all holes"""
+    settings.check()
+    matrix = machine_matrix(holes, settings)
+    points = [(round(matrix[0] * x + matrix[4], 4) + 0.0, round(y + matrix[5], 4) + 0.0)
+              for x, y in drill_points(holes, settings.bit)]
+    up = "G0 Z%.3f F%g" % (settings.travel_height, settings.travel_feed)
+    lines = job_start("%d holes with a %g mm bit" % (len(points), settings.bit),
+                      settings, matrix, board) + [up]
     for x, y in sort_points(points, (0.0, 0.0)):
-        lines += ["G0 X%.4f Y%.4f F%g" % (x + 0.0, y + 0.0, settings.travel_feed),
+        lines += ["G0 X%.4f Y%.4f F%g" % (x, y, settings.travel_feed),
                   "G0 Z%.3f F%g" % (APPROACH, settings.travel_feed)]
         if settings.dwell:
             lines.append("G4 P%d" % round(settings.dwell * 1000))
         lines += ["G1 Z%.3f F%g" % (-settings.depth, settings.drill_feed), up]
     return lines
+
+
+def write_outline_file(filename, holes, settings):
+    """Write the G-Code which mills out the board. It uses the same coordinates
+    as the drilling job. Returns the file name and a list of warnings"""
+    settings.check()
+    matrix = machine_matrix(holes, settings)
+    with open(filename, encoding = "utf-8") as f:
+        text = f.read()
+    try:
+        outlines, _copper = pcbview.read_board(text, "B.Cu", strict = True)
+        # KiCad's Y axis points down
+        outlines = [[(matrix[0] * x + matrix[4], matrix[5] - y) for x, y in loop] for loop in outlines]
+        lines, unreachable = pcboutline.outline_gcode(outlines, settings)
+    except ValueError as e:
+        raise DrillError(str(e))
+    comment = "Board outline with a %g mm mill" % settings.mill
+    name = os.path.splitext(filename)[0] + OUTLINE_SUFFIX
+    write_generated(name, HEADER, filename, job_start(comment, settings, matrix, filename) + lines)
+    warnings = []
+    if unreachable:
+        warnings.append(_("Warning: the outline has cutouts, notches or gaps between boards which "
+                          "are too narrow for the %g mm mill, they are not milled completely") % settings.mill)
+    return name, warnings
+
+
+def align_outline(filename, lines, alignment):
+    """Align the outline job which belongs to a drilling job, return the new
+    file name or None if there isn't any"""
+    if not filename.endswith(DRILL_SUFFIX):
+        return None
+    outline = filename[:-len(DRILL_SUFFIX)] + OUTLINE_SUFFIX
+    if not os.path.exists(outline):
+        return None
+    with open(outline, encoding = "utf-8") as f:
+        outline_lines = f.read().splitlines()
+
+    def board_position(job):
+        return next((line for line in job[:10] if line.startswith(BOARD_PREFIX)), None)
+    if board_position(lines) is None or board_position(lines) != board_position(outline_lines):
+        raise AlignError(_("%s does not belong to this drilling job and was not aligned. "
+                           "Please open the board again to create both.") % outline)
+    return write_aligned(outline, outline_lines, alignment)
 
 
 def describe(holes, bit):
@@ -237,7 +308,7 @@ def describe(holes, bit):
 
 def write_drill_file(filename, holes, settings):
     """Write the G-Code next to the board, return its name"""
-    name = os.path.splitext(filename)[0] + "_drill.gcode"
+    name = os.path.splitext(filename)[0] + DRILL_SUFFIX
     write_generated(name, HEADER, filename, drill_gcode(
         holes, settings, filename if filename.lower().endswith(".kicad_pcb") else None))
     return name
@@ -247,20 +318,30 @@ def main():
     defaults = DrillSettings()
     parser = argparse.ArgumentParser(description = "Create drilling G-Code from a KiCad board or drill file")
     parser.add_argument("filename", help = ".kicad_pcb or .drl file")
-    for name in ("bit", "depth", "travel_height", "drill_feed", "travel_feed", "dwell"):
+    for name in ("bit", "depth", "travel_height", "drill_feed", "travel_feed", "dwell", "mill", "mill_step",
+                 "mill_feed", "mill_plunge"):
         parser.add_argument("--" + name.replace("_", "-"), type = float,
                             default = getattr(defaults, name), help = "default: %(default)s")
     parser.add_argument("--top", dest = "copper_side", action = "store_false",
                         help = "drill from the top instead of the bottom copper side")
+    parser.add_argument("--tabs", type = int, default = defaults.tabs,
+                        help = "number of holding tabs of the outline, default: %(default)s")
+    parser.add_argument("--no-outline", dest = "outline", action = "store_false",
+                        help = "don't create the job which mills out the board")
     args = vars(parser.parse_args())
     filename = args.pop("filename")
     settings = DrillSettings(**args)
     try:
         holes = read_holes(filename)
         print(write_drill_file(filename, holes, settings))
+        text = describe(holes, settings.bit)
+        if settings.outline and filename.lower().endswith(".kicad_pcb"):
+            name, warnings = write_outline_file(filename, holes, settings)
+            print(name)
+            text += warnings
     except (DrillError, AlignError, OSError) as e:
         parser.exit(1, "%s\n" % e)
-    for line in describe(holes, settings.bit):
+    for line in text:
         print(line)
 
 

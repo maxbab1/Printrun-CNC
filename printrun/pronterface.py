@@ -1769,6 +1769,12 @@ Printrun. If not, see <http://www.gnu.org/licenses/>."""
         self.log(_("Drilling job saved to %s") % name)
         for line in pcbdrill.describe(holes, settings.bit):
             self.log(line)
+        if settings.outline and filename.lower().endswith(".kicad_pcb"):
+            try:
+                outline, warnings = pcbdrill.write_outline_file(filename, holes, settings)
+                self.log("\n".join([_("Outline milling job saved to %s") % outline] + warnings))
+            except (pcbdrill.DrillError, gcodealign.AlignError, OSError) as e:
+                self.logError(_("Could not create the outline milling job: %s") % e)
         self.loadfile(None, name)
 
     def load_gcode_async(self, filename):

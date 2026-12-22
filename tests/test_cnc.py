@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from printrun import gcodealign, gcoder, pcbdrill, pcbview
+from printrun import gcodealign, gcoder, pcbdrill, pcboutline, pcbview
 from printrun.gcodealign import AlignError, Alignment, align_lines
 
 JOB = """(milling job)
@@ -313,6 +313,102 @@ class TestPcbView(unittest.TestCase):
                     distances = [min(math.dist(v[:2], h) for v in pad) for h in hole]
                     self.assertAlmostEqual(min(distances), math.hypot(1, 0.5), places = 3)
                 self.assertIsNone(pcbview.load_for_gcode(parse(lines).lines, folder + "/none"))
+
+
+SQUARE = [(0, 0), (50, 0), (50, 40), (0, 40)]
+
+
+class TestOutline(unittest.TestCase):
+
+    def cuts(self, outlines, **settings):
+        lines, unreachable = pcboutline.outline_gcode(outlines, pcbdrill.DrillSettings(**settings))
+        gcode = parse(lines)
+        segments = []
+        last = (0, 0, 0)
+        for line in gcode.lines:
+            position = line.current_x, line.current_y, line.current_z
+            if line.extruding:
+                segments.append((last, position))
+            elif position[:2] != last[:2]:
+                self.assertEqual(position[2], 3)  # Travels are above the board
+            last = position
+        self.assertEqual(last[2], 3)
+        return segments, unreachable
+
+    def test_offset(self):
+        for loop in (SQUARE, SQUARE[::-1]):
+            paths, unreachable = pcboutline.tool_paths([loop], 3)
+            self.assertFalse(unreachable)
+            (path, cutout), = paths
+            self.assertFalse(cutout)
+            # Clockwise, straight sides and round corners
+            self.assertAlmostEqual(pcboutline.signed_area(path),
+                                   -(2000 + 180 * 1.5 + math.pi * 1.5 ** 2), delta = 0.2)
+            self.assertAlmostEqual(min(p[0] for p in path), -1.5)
+            self.assertAlmostEqual(max(p[1] for p in path), 41.5)
+
+    def test_cutout(self):
+        hole = [(10, 10), (20, 10), (20, 20), (10, 20)]
+        paths, unreachable = pcboutline.tool_paths([SQUARE, hole], 3)
+        self.assertFalse(unreachable)
+        self.assertEqual([cutout for _path, cutout in paths], [True, False])
+        self.assertAlmostEqual(pcboutline.signed_area(paths[0][0]), 49, delta = 0.05)
+
+    def test_too_narrow(self):
+        slit = [(10, 10), (12, 10), (12, 20), (10, 20)]
+        self.assertTrue(pcboutline.tool_paths([SQUARE, slit], 3)[1])
+        notch = [(0, 0), (20, 0), (20, 20), (22, 20), (22, 0), (50, 0), (50, 40), (0, 40)]
+        self.assertTrue(pcboutline.tool_paths([notch], 3)[1])
+        for gap, too_narrow in ((1, True), (4, False)):  # Two boards
+            neighbour = [(x + 50 + gap, y) for x, y in SQUARE]
+            paths, unreachable = pcboutline.tool_paths([SQUARE, neighbour], 3)
+            self.assertEqual((len(paths), unreachable), (1, True) if too_narrow else (2, False))
+
+    def test_passes_and_tabs(self):
+        segments, _unreachable = self.cuts([SQUARE], depth = 2, mill_step = 0.6)
+        self.assertEqual(sorted({round(b[2], 3) for _a, b in segments}), [-2, -1.5, -1, -0.8, -0.5])
+        for depth in (-1, -1.5, -2):
+            deep = sum(math.dist(a, b) for a, b in segments if a[2] == b[2] == depth)
+            self.assertAlmostEqual(deep, 180 + 3 * math.pi - 4 * 5, delta = 0.1)
+        tabs = [(a, b) for a, b in segments if a[2] == b[2] == -0.8]
+        self.assertAlmostEqual(sum(math.dist(a, b) for a, b in tabs), 3 * 4 * 5, delta = 0.01)
+        for a, b in tabs:  # On straight sides
+            self.assertTrue(math.isclose(a[0], b[0], abs_tol = 1e-3)
+                            or math.isclose(a[1], b[1], abs_tol = 1e-3))
+        segments, _unreachable = self.cuts([SQUARE], tabs = 0)
+        self.assertEqual({round(b[2], 3) for _a, b in segments}, {-0.5, -1, -1.5, -2})
+
+    def test_open_outline_rejected(self):
+        line = '(gr_line (start %s) (end %s) (layer "Edge.Cuts") (width 0.1))'
+        for lines in ("", line % ("0 0", "10 0") + line % ("10 0", "10 10")):
+            with self.assertRaises(ValueError):
+                pcbview.read_board("(kicad_pcb (version 20240108) %s)" % lines, "B.Cu", strict = True)
+
+    def test_aligned_together(self):
+        holes = [((105.0, -25.0), (105.0, -25.0), 1.0), ((115.0, -45.0), (115.0, -45.0), 1.0)]
+        settings = pcbdrill.DrillSettings()
+        alignment = Alignment([(0, 0), (10, 20)], [(3, 4), (-17, 14)])
+        with tempfile.TemporaryDirectory() as folder:
+            board = os.path.join(folder, "x.kicad_pcb")
+            with open(board, "w", encoding = "utf-8") as f:
+                f.write(BOARD)
+            drill = pcbdrill.write_drill_file(board, holes, settings)
+            with open(drill, encoding = "utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertIsNone(pcbdrill.align_outline(drill, lines, alignment))
+            outline, warnings = pcbdrill.write_outline_file(board, holes, settings)
+            self.assertEqual(len(warnings), 1)  # The 2 mm hole of the board
+            aligned = pcbdrill.align_outline(drill, lines, alignment)
+            self.assertTrue(aligned.endswith("x_outline_aligned.gcode"))
+            with open(outline, encoding = "utf-8") as before, open(aligned, encoding = "utf-8") as after:
+                for old, new in zip(trace(before), trace(after)):
+                    if old[:2] != (0, 0):
+                        expected = alignment.apply(complex(*old[:2]))
+                        self.assertAlmostEqual(abs(complex(*new[:2]) - expected), 0, places = 3)
+            # Another drilling job with a different zero point
+            pcbdrill.write_outline_file(board, holes[:1], settings)
+            with self.assertRaises(AlignError):
+                pcbdrill.align_outline(drill, lines, alignment)
 
 
 if __name__ == '__main__':

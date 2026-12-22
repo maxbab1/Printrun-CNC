@@ -170,6 +170,13 @@ class DrillDialog(wx.Dialog):
         ("travel_feed", _("Travel speed (mm/min):"), 0, 50, 20000),
         ("dwell", _("Wait above each hole (s):"), 1, 0.5, 60),
     )
+    OUTLINE_FIELDS = (
+        ("mill", _("Mill diameter (mm):"), 2, 0.1, 20),
+        ("mill_step", _("Depth of each pass (mm):"), 2, 0.1, 20),
+        ("mill_feed", _("Milling speed (mm/min):"), 0, 10, 5000),
+        ("mill_plunge", _("Plunge speed (mm/min):"), 0, 5, 5000),
+        ("tabs", _("Holding tabs (0 for none):"), 0, 1, 50),
+    )
 
     def __init__(self, root, filename, holes, settings):
         super().__init__(root, title = _("Drill %s") % os.path.basename(filename))
@@ -183,28 +190,49 @@ class DrillDialog(wx.Dialog):
             "The spindle has to be switched on by hand."))
         help_text.Wrap(460)
         sizer.Add(help_text, 0, wx.ALL, space)
-        grid = wx.FlexGridSizer(2, space, space)
-        grid.AddGrowableCol(0, 1)
         self.widgets = {}
-        for name, label, digits, increment, maximum in self.FIELDS:
-            widget = wx.SpinCtrlDouble(self, min = 0, max = maximum, inc = increment,
-                                       initial = getattr(settings, name), size = (150, -1))
-            widget.SetDigits(digits)
-            grid.Add(wx.StaticText(self, label = label), 0, wx.ALIGN_CENTER_VERTICAL)
-            grid.Add(widget)
-            self.widgets[name] = widget
-        sizer.Add(grid, 0, wx.EXPAND | wx.ALL, space)
+
+        def add_fields(fields):
+            grid = wx.FlexGridSizer(2, space, space)
+            grid.AddGrowableCol(0, 1)
+            for name, label, digits, increment, maximum in fields:
+                widget = wx.SpinCtrlDouble(self, min = 0, max = maximum, inc = increment,
+                                           initial = getattr(settings, name), size = (150, -1))
+                widget.SetDigits(digits)
+                grid.Add(wx.StaticText(self, label = label), 0, wx.ALIGN_CENTER_VERTICAL)
+                grid.Add(widget)
+                self.widgets[name] = widget
+            sizer.Add(grid, 0, wx.EXPAND | wx.ALL, space)
+
+        add_fields(self.FIELDS)
         self.widgets["copper_side"] = wx.CheckBox(self, label = _("Bottom copper side faces up (mirrored)"))
         self.widgets["copper_side"].SetValue(settings.copper_side)
         sizer.Add(self.widgets["copper_side"], 0, wx.ALL, space)
         sizer.Add(wx.StaticText(self, label = _("%d holes") % len(holes)), 0, wx.ALL, space)
+        outline_box = wx.CheckBox(self, label = _("Also create a file to mill out the board (same depth)"))
+        self.widgets["outline"] = outline_box
+        sizer.Add(wx.StaticLine(self), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, space)
+        sizer.Add(outline_box, 0, wx.ALL, space)
+        add_fields(self.OUTLINE_FIELDS)
+
+        def outline_toggled(event = None):
+            for field in self.OUTLINE_FIELDS:
+                self.widgets[field[0]].Enable(outline_box.GetValue())
+        outline_box.SetValue(settings.outline)
+        outline_box.Bind(wx.EVT_CHECKBOX, outline_toggled)
+        outline_toggled()
+        if not filename.lower().endswith(".kicad_pcb"):
+            # Drill files don't contain the outline. Keep the stored setting
+            outline_box.Disable()
+            outline_box.SetToolTip(_("Only possible when opening the .kicad_pcb file"))
         sizer.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.EXPAND | wx.ALL, space)
         self.SetSizerAndFit(sizer)
         self.Bind(wx.EVT_BUTTON, self.on_ok, id = wx.ID_OK)
         self.CenterOnParent()
 
     def get_settings(self):
-        return pcbdrill.DrillSettings(**{name: widget.GetValue()
+        defaults = vars(pcbdrill.DrillSettings())
+        return pcbdrill.DrillSettings(**{name: type(defaults[name])(widget.GetValue())
                                          for name, widget in self.widgets.items()})
 
     def on_ok(self, event):
@@ -308,6 +336,8 @@ class AlignDialog(wx.Dialog):
         for button in self.measure_buttons:
             button.Disable()
         self.real_fields[index].SetValue("")
+        # Motors which are switched off when idle would lose the position
+        self.root.p.send_now("M84 S0")
 
         def done(position):
             for button in self.measure_buttons:
@@ -369,5 +399,12 @@ class AlignDialog(wx.Dialog):
             wx.MessageBox(str(e), _("Align"), wx.OK | wx.ICON_ERROR, self)
             return
         self.root.log(_("Aligned G-Code saved to %s (rotated by %.3f°)") % (name, alignment.angle))
+        try:
+            outline = pcbdrill.align_outline(self.filename, self.lines, alignment)
+            if outline:
+                self.root.log(_("The outline was aligned as well: %s\nAfter drilling, change the tool, "
+                                "zero Z only and load this file.") % outline)
+        except (gcodealign.AlignError, OSError) as e:
+            self.root.logError(str(e))
         self.Close()
         self.root.loadfile(None, name)
