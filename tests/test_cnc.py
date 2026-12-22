@@ -312,6 +312,14 @@ class TestPcbView(unittest.TestCase):
                     hole = gcodealign.find_plunges(job)
                     distances = [min(math.dist(v[:2], h) for v in pad) for h in hole]
                     self.assertAlmostEqual(min(distances), math.hypot(1, 0.5), places = 3)
+                    # The 2D view has to match the 3D view
+                    outlines, copper = pcbview.contours_for_gcode(job, folder)
+                    for contours, triangles in ((outlines, board.sheet), (copper, board.copper)):
+                        points = [p for contour in contours for p in contour.tolist()]
+                        for axis in (0, 1):
+                            values = [p[axis] for p in points]
+                            self.assertAlmostEqual(min(values), triangles[:, axis].min(), places = 3)
+                            self.assertAlmostEqual(max(values), triangles[:, axis].max(), places = 3)
                 self.assertIsNone(pcbview.load_for_gcode(parse(lines).lines, folder + "/none"))
 
 

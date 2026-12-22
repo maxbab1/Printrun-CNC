@@ -343,7 +343,8 @@ layer. This can be disabled with the "Display cutting moves" option.
   attached to the frame. These jobs disable the idle timeout of the motors (`M84 S0`), as the position
   would get lost otherwise. Use "Motors off" when finished.
 * **Align...** matches the loaded file to a workpiece which is not clamped
-  exactly straight, e.g. to drill an etched PCB. Choose two holes of the file,
+  exactly straight, e.g. to drill an etched PCB. Choose two holes of the file
+  (the dialog shows the 30 x 30 mm of the board around each of them),
   jog the tool above each of them and click "Use current position". A rotated
   and moved copy named `<file>_aligned.gcode` is saved next to the original and
   loaded. Don't zero or home X and Y between measuring and running that file.

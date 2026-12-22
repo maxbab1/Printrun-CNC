@@ -413,19 +413,35 @@ def build_geometry(outlines, copper, matrix):
                          place(triangulate(copper, union = True), COPPER_HEIGHT).astype(np.float32))
 
 
-def load_for_gcode(lines, folder):
-    """Load the board a drilling job was made from, None if there isn't any"""
-    for number, line in enumerate(lines):
-        if number >= 10:
-            return None
-        if line.raw.startswith(BOARD_PREFIX):
-            break
-    else:
+def read_for_gcode(lines, folder):
+    """Read the board a drilling job (lines of text) was made from. Returns
+    outlines, copper and matrix, or None if there isn't any board"""
+    line = next((line for line in lines[:10] if line.startswith(BOARD_PREFIX)), None)
+    if line is None:
         return None
-    info = json.loads(line.raw[len(BOARD_PREFIX):])
+    info = json.loads(line[len(BOARD_PREFIX):])
     filename = os.path.join(folder, os.path.basename(info["file"]))
     if not os.path.exists(filename):
         return None
     with open(filename, encoding = "utf-8") as f:
         outlines, copper = read_board(f.read(), info["layer"])
-    return build_geometry(outlines, copper, info["matrix"])
+    return outlines, copper, info["matrix"]
+
+
+def load_for_gcode(lines, folder):
+    """Triangles of the board a drilling job was made from, None if there isn't any"""
+    board = read_for_gcode([line.raw for line in lines[:10]], folder)
+    return build_geometry(*board) if board else None
+
+
+def contours_for_gcode(lines, folder):
+    """Outlines and copper of the board in G-Code coordinates, as lists of
+    n x 2 arrays. None if there isn't any board"""
+    board = read_for_gcode(lines, folder)
+    if not board:
+        return None
+    outlines, copper, (a, b, c, d, x, y) = board
+    # KiCad's Y axis points down
+    turned = np.array([[a, c], [-b, -d]])
+    return tuple([np.asarray(contour, dtype = float) @ turned + (x, y) for contour in contours]
+                 for contours in (outlines, copper))

@@ -21,7 +21,7 @@ import re
 
 import wx
 
-from printrun import gcodealign, pcbdrill
+from printrun import gcodealign, pcbdrill, pcbview
 from printrun.utils import install_locale
 from .utils import make_button
 from .widgets import get_space
@@ -244,6 +244,100 @@ class DrillDialog(wx.Dialog):
         event.Skip()
 
 
+class HoleView(wx.Panel):
+    """Shows the part of the board around one hole, as seen from above the
+    machine"""
+
+    SECTION = 30  # Width and height of the visible part (mm)
+    HOLE = 0.8  # Displayed diameter (mm)
+
+    def __init__(self, parent, board, holes):
+        """board: result of pcbview.contours_for_gcode, may be None"""
+        super().__init__(parent, size = (260, 260), style = wx.FULL_REPAINT_ON_RESIZE)
+        self.SetMinSize((260, 260))
+        self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+        self.outlines, copper = board or ([], [])
+        self.copper = [(contour, contour.min(0), contour.max(0)) for contour in copper]
+        self.holes = holes
+        self.point = None
+        self.Bind(wx.EVT_PAINT, self.on_paint)
+
+    def set_point(self, point):
+        if point != self.point:
+            self.point = point
+            self.Refresh()
+
+    def on_paint(self, event):
+        dc = wx.AutoBufferedPaintDC(self)
+        dc.SetBackground(wx.Brush(self.GetBackgroundColour()))
+        dc.Clear()
+        gc = wx.GraphicsContext.Create(dc)
+        width, height = self.GetClientSize()
+        size = min(width, height)
+        if not gc or size < 10:
+            return
+        # The section is a square in the middle of the panel
+        gc.Translate((width - size) / 2, (height - size) / 2)
+        gc.Clip(0, 0, size, size)
+        gc.SetPen(wx.TRANSPARENT_PEN)
+        gc.SetBrush(wx.Brush(wx.Colour(40, 40, 40)))
+        gc.DrawRectangle(0, 0, size, size)
+        if self.point is None:
+            return
+        scale = size / self.SECTION
+        cx, cy = self.point
+        reach = self.SECTION / 2
+
+        def place(x, y):
+            return size / 2 + (x - cx) * scale, size / 2 - (y - cy) * scale
+
+        def add_contour(path, contour):
+            points = [place(x, y) for x, y in contour.tolist()]
+            path.MoveToPoint(*points[0])
+            for position in points[1:]:
+                path.AddLineToPoint(*position)
+            path.CloseSubpath()
+
+        def draw_circle(center, radius):
+            x, y = place(*center)
+            gc.DrawEllipse(x - radius, y - radius, 2 * radius, 2 * radius)
+
+        if self.outlines:
+            path = gc.CreatePath()
+            for outline in self.outlines:
+                add_contour(path, outline)
+            gc.SetBrush(wx.Brush(wx.Colour(30, 95, 55)))
+            gc.SetPen(wx.Pen(wx.Colour(225, 225, 225), 2))
+            gc.DrawPath(path, wx.ODDEVEN_RULE)
+        gc.SetPen(wx.TRANSPARENT_PEN)
+        gc.SetBrush(wx.Brush(wx.Colour(215, 135, 65)))
+        for contour, low, high in self.copper:
+            if (low[0] < cx + reach and high[0] > cx - reach
+                    and low[1] < cy + reach and high[1] > cy - reach):
+                path = gc.CreatePath()
+                add_contour(path, contour)
+                gc.FillPath(path, wx.WINDING_RULE)
+
+        radius = max(2, self.HOLE / 2 * scale)
+        gc.SetBrush(wx.Brush(wx.Colour(20, 20, 20) if self.copper else wx.Colour(190, 190, 190)))
+        for hole in self.holes:
+            if max(abs(hole[0] - cx), abs(hole[1] - cy)) < reach + self.HOLE:
+                draw_circle(hole, radius)
+
+        # Ring around the selected hole, marks at the edges to find it quickly.
+        # A full crosshair would cover other holes in the same row
+        ring = radius + 1.2 * scale
+        middle = size / 2
+        mark = 2.5 * scale
+        gc.SetBrush(wx.TRANSPARENT_BRUSH)
+        for color, thickness in ((wx.Colour(0, 0, 0), 5), (wx.Colour(0, 230, 255), 2)):
+            gc.SetPen(wx.Pen(color, thickness))
+            draw_circle(self.point, ring)
+            for start, end in ((0, mark), (size - mark, size)):
+                gc.StrokeLine(start, middle, end, middle)
+                gc.StrokeLine(middle, start, middle, end)
+
+
 class AlignDialog(wx.Dialog):
     """Creates a copy of the G-Code which matches the position of the workpiece"""
 
@@ -298,6 +392,25 @@ class AlignDialog(wx.Dialog):
             self.measure_buttons.append(button)
         sizer.Add(grid, 0, wx.EXPAND | wx.ALL, space)
 
+        try:
+            board = pcbview.contours_for_gcode(lines, os.path.dirname(filename))
+        except Exception as e:
+            # The alignment also works without seeing the board
+            board = None
+            root.logError(_("Could not display the PCB: %s") % e)
+        views = wx.BoxSizer(wx.HORIZONTAL)
+        self.hole_views = []
+        for index in range(2):
+            view = HoleView(self, board, plunges)
+            view.SetToolTip(_("%d x %d mm around the hole, seen from above with X to the right "
+                              "and Y to the back") % (view.SECTION, view.SECTION))
+            column = wx.BoxSizer(wx.VERTICAL)
+            column.Add(wx.StaticText(self, label = _("Point %d:") % (index + 1)), 0, wx.BOTTOM, space)
+            column.Add(view, 1, wx.EXPAND)
+            views.Add(column, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, space)
+            self.hole_views.append(view)
+        sizer.Add(views, 1, wx.EXPAND | wx.TOP | wx.BOTTOM, space)
+
         self.scale_box = wx.CheckBox(self, label = _("Also scale to the measured distance"))
         self.scale_box.SetToolTip(_("Compensates a print or etching mask which came out slightly "
                                     "too large or too small. Applies to X and Y equally."))
@@ -307,7 +420,7 @@ class AlignDialog(wx.Dialog):
         self.result = wx.StaticText(self, label = "\n" * 4, style = wx.ST_NO_AUTORESIZE)
         # Keep room for the longest message
         self.result.SetMinSize((-1, self.result.GetBestSize().height))
-        sizer.Add(self.result, 1, wx.EXPAND | wx.ALL, space)
+        sizer.Add(self.result, 0, wx.EXPAND | wx.ALL, space)
 
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.AddStretchSpacer()
@@ -362,7 +475,9 @@ class AlignDialog(wx.Dialog):
         return gcodealign.Alignment(points[:2], points[2:], self.scale_box.GetValue())
 
     def update(self, event = None):
-        """Show what the current points result in"""
+        """Show the selected holes and what the current points result in"""
+        for view, field in zip(self.hole_views, self.file_fields):
+            view.set_point(parse_point(field.GetValue()))
         alignment = None
         try:
             alignment = self.get_alignment()
